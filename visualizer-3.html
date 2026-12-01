@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Vintage Blob Visualizer</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #000;
+      overflow: hidden;
+      touch-action: none;
+      font-family: system-ui, sans-serif;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    #ui {
+      position: fixed;
+      top: 20px;
+      left: 20px;
+      color: #fff;
+      background: rgba(0,0,0,0.65);
+      padding: 16px 20px;
+      border-radius: 12px;
+      max-width: 300px;
+      z-index: 10;
+    }
+    #ui.hidden { display: none; }
+    button {
+      background: #ff00aa;
+      color: white;
+      border: none;
+      padding: 12px 20px;
+      border-radius: 8px;
+      font-size: 16px;
+      cursor: pointer;
+      width: 100%;
+      margin-top: 8px;
+    }
+    button:active { transform: scale(0.98); }
+    label {
+      display: block;
+      font-size: 13px;
+      margin-top: 12px;
+    }
+    input[type="range"] {
+      width: 100%;
+      margin-top: 4px;
+    }
+    #info {
+      font-size: 13px;
+      line-height: 1.4;
+      margin-top: 10px;
+      opacity: 0.9;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <div id="ui">
+    <strong>Vintage Blob Visualizer</strong>
+    <div id="info">Tap to start microphone.<br>Black background for projector use.</div>
+    <label>Sensitivity: <span id="sensVal">0.35</span>
+      <input type="range" id="sensitivity" min="0.15" max="0.8" step="0.01" value="0.35">
+    </label>
+    <button id="startBtn">Start Mic</button>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const ui = document.getElementById('ui');
+    const startBtn = document.getElementById('startBtn');
+    const info = document.getElementById('info');
+    const sensSlider = document.getElementById('sensitivity');
+    const sensVal = document.getElementById('sensVal');
+
+    let audioCtx, analyser, dataArray, source;
+    let running = false;
+
+    // Visual blobs
+    const NUM_BLOBS = 14;
+    const blobs = [];
+    const BOLD_COLORS = [
+      '#ff00aa', // default / low pressure
+      '#00ffcc',
+      '#ff6600',
+      '#cc00ff',
+      '#00ff66'
+    ];
+    const PRESSURE_COLORS = [
+      '#ff00aa', // calm
+      '#ff3399',
+      '#ff6600', // building
+      '#ff3300',
+      '#ff0000'  // high pressure
+    ];
+    let currentColor = BOLD_COLORS[0];
+    let colorIndex = 0;
+    let lastColorChange = 0;
+
+    // Audio / BPM state
+    let energyHistory = [];
+    let onsetTimes = [];
+    let bpm = 0;
+    let bpmLocked = false;
+    let bpmStartTime = 0;
+    let lastOnsetTime = 0;
+    let lastEnergyTime = 0;
+    let hysteresisUntil = 0;
+    let recentBPMs = [];
+    let sensitivity = 0.35;
+
+    const BPM_WINDOW_MS = 5000;
+    const MIN_ONSET_GAP = 140;
+    const LATENCY_COMP_MS = 70;
+    const HYSTERESIS_MS = 4000;
+
+    function noise(t, seed = 0) {
+      return Math.sin(t * 0.7 + seed) * 0.5 +
+             Math.sin(t * 1.3 + seed * 2) * 0.3 +
+             Math.sin(t * 2.1 + seed * 3) * 0.2;
+    }
+
+    function resize() {
+      canvas.width = window.innerWidth * devicePixelRatio;
+      canvas.height = window.innerHeight * devicePixelRatio;
+      ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    function initBlobs() {
+      blobs.length = 0;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      for (let i = 0; i < NUM_BLOBS; i++) {
+        const isBully = i === 0;
+        blobs.push({
+          x: w * 0.2 + Math.random() * w * 0.6,
+          y: h * 0.2 + Math.random() * h * 0.6,
+          vx: (Math.random() - 0.5) * (isBully ? 1.2 : 0.4),
+          vy: (Math.random() - 0.5) * (isBully ? 1.2 : 0.4),
+          baseR: isBully ? 70 : (40 + Math.random() * 50),
+          phase: Math.random() * Math.PI * 2,
+          seed: Math.random() * 100,
+          onsetFlash: 0,
+          isBully: isBully,
+          pressure: 0,
+          color: PRESSURE_COLORS[0]
+        });
+      }
+    }
+    initBlobs();
+
+    function getBandEnergy(freqData, sampleRate, fftSize, lowHz, highHz) {
+      const binWidth = sampleRate / fftSize;
+      const startBin = Math.max(1, Math.floor(lowHz / binWidth));
+      const endBin = Math.min(Math.ceil(highHz / binWidth), freqData.length - 1);
+      let sum = 0;
+      let count = 0;
+      for (let i = startBin; i <= endBin; i++) {
+        sum += freqData[i];
+        count++;
+      }
+      return count ? (sum / count) / 255 : 0;
+    }
+
+    function getOverallEnergy(freqData) {
+      let sum = 0;
+      for (let i = 2; i < freqData.length; i++) sum += freqData[i];
+      return (sum / (freqData.length - 2)) / 255;
+    }
+
+    function detectOnset(bass, mid, overall, time) {
+      // EDM-friendly weighting: strong sub-bass + broader mid + overall
+      const combined = bass * 0.5 + mid * 0.3 + overall * 0.2;
+      energyHistory.push({ t: time, e: combined });
+      if (energyHistory.length > 40) energyHistory.shift();
+
+      const avg = energyHistory.reduce((a, b) => a + b.e, 0) / energyHistory.length;
+      // Lowered adaptive threshold, scaled by user sensitivity
+      const thresh = Math.max(0.04, avg * (1.4 - sensitivity * 0.6));
+
+      if (combined > thresh && combined > 0.06) {
+        lastEnergyTime = time;
+        const lastOnset = onsetTimes.length ? onsetTimes[onsetTimes.length - 1] : 0;
+        if (time - lastOnset > MIN_ONSET_GAP) {
+          onsetTimes.push(time);
+          lastOnsetTime = time;
+          if (onsetTimes.length > 50) onsetTimes.shift();
+          // Flash all blobs a bit on onset
+          for (let b of blobs) b.onsetFlash = 1;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function updateBPM(now) {
+      // Hysteresis: keep last BPM alive for a while after energy drops
+      if (now < hysteresisUntil && bpm > 0) {
+        bpmLocked = true;
+        return;
+      }
+
+      const recentOnsets = onsetTimes.filter(t => now - t < BPM_WINDOW_MS);
+
+      // Fallback: steady energy but few sharp onsets
+      const recentEnergy = energyHistory.filter(e => now - e.t < 4000);
+      const avgRecent = recentEnergy.length
+        ? recentEnergy.reduce((a, b) => a + b.e, 0) / recentEnergy.length
+        : 0;
+
+      if (recentOnsets.length < 3 && avgRecent > 0.08 && recentEnergy.length > 15) {
+        // Rough estimate from energy rhythm if possible, otherwise hold previous or use a default dance BPM
+        if (bpm === 0) bpm = 128;
+        bpmLocked = true;
+        if (!bpmStartTime) bpmStartTime = now - LATENCY_COMP_MS;
+        hysteresisUntil = now + HYSTERESIS_MS;
+        return;
+      }
+
+      if (recentOnsets.length < 4) {
+        if (now - lastEnergyTime > 2500) bpmLocked = false;
+        return;
+      }
+
+      const intervals = [];
+      for (let i = 1; i < recentOnsets.length; i++) {
+        const dt = recentOnsets[i] - recentOnsets[i - 1];
+        if (dt > 180 && dt < 1400) intervals.push(dt);
+      }
+      if (intervals.length < 3) return;
+
+      const avgInterval = intervals.reduce((a, b) => a + b, 0) / intervals.length;
+      let newBpm = 60000 / avgInterval;
+      newBpm = Math.max(70, Math.min(180, newBpm));
+
+      recentBPMs.push(newBpm);
+      if (recentBPMs.length > 16) recentBPMs.shift();
+      // Stronger smoothing so BPM doesn't jump and cause pulse fade
+      const sorted = [...recentBPMs].sort((a, b) => a - b);
+      const mid = sorted[Math.floor(sorted.length / 2)];
+      bpm = bpm * 0.7 + mid * 0.3;
+
+      bpmLocked = true;
+      if (!bpmStartTime || now - lastEnergyTime < 500) {
+        bpmStartTime = now - LATENCY_COMP_MS;
+      }
+      hysteresisUntil = now + HYSTERESIS_MS;
+    }
+
+    function getPulse(now) {
+      if (!bpmLocked || bpm < 60) return 0;
+      const elapsed = now - bpmStartTime;
+      const beatPeriod = 60000 / bpm;
+      const phase = (elapsed % beatPeriod) / beatPeriod;
+      let pulse = Math.pow(Math.max(0, 1 - phase * 2.4), 1.5);
+
+      // Fade during hysteresis tail
+      if (now > lastEnergyTime + 800 && now < hysteresisUntil) {
+        const fade = 1 - (now - (lastEnergyTime + 800)) / (HYSTERESIS_MS - 800);
+        pulse *= Math.max(0, fade);
+      }
+      return pulse;
+    }
+
+    function updateBlobs(dt, now, pulse) {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const baseIntensity = bpmLocked ? (0.4 + pulse * 0.95) : 0.1;
+
+      // Calculate pressure for every blob first
+      for (let b of blobs) {
+        let pressure = 0;
+        for (let o of blobs) {
+          if (o === b) continue;
+          const dx = b.x - o.x;
+          const dy = b.y - o.y;
+          const dist = Math.sqrt(dx * dx + dy * dy) + 1;
+          const influence = Math.max(0, 1 - dist / 220);
+          pressure += influence * (o.isBully ? 2.2 : 1);
+        }
+        b.pressure = pressure;
+        // Map pressure to color
+        const idx = Math.min(PRESSURE_COLORS.length - 1, Math.floor(pressure * 1.4));
+        b.color = PRESSURE_COLORS[idx];
+      }
+
+      for (let b of blobs) {
+        const t = now * 0.001;
+        const moveScale = b.isBully ? 0.035 : 0.014;
+        b.vx += noise(t, b.seed) * moveScale;
+        b.vy += noise(t + 10, b.seed) * moveScale;
+        b.vx *= b.isBully ? 0.94 : 0.96;
+        b.vy *= b.isBully ? 0.94 : 0.96;
+
+        // Mild clustering only — keep them more independent so multiple structures form
+        let cx = 0, cy = 0;
+        for (let o of blobs) { cx += o.x; cy += o.y; }
+        cx /= blobs.length; cy /= blobs.length;
+        b.vx += (cx - b.x) * 0.00008;
+        b.vy += (cy - b.y) * 0.00008;
+
+        // Repulsion — bully pushes harder
+        for (let o of blobs) {
+          if (o === b) continue;
+          const dx = b.x - o.x;
+          const dy = b.y - o.y;
+          const dist2 = dx * dx + dy * dy + 1;
+          if (dist2 < 22000) {
+            const force = (b.isBully ? 28 : 10) / dist2;
+            b.vx += dx * force;
+            b.vy += dy * force;
+          }
+        }
+
+        b.x += b.vx * dt * 60;
+        b.y += b.vy * dt * 60;
+
+        if (b.x < 50) b.vx += b.isBully ? 0.4 : 0.18;
+        if (b.x > w - 50) b.vx -= b.isBully ? 0.4 : 0.18;
+        if (b.y < 50) b.vy += b.isBully ? 0.4 : 0.18;
+        if (b.y > h - 50) b.vy -= b.isBully ? 0.4 : 0.18;
+
+        b.x = Math.max(20, Math.min(w - 20, b.x));
+        b.y = Math.max(20, Math.min(h - 20, b.y));
+
+        const reach = bpmLocked ? (1 + pulse * 0.6) : 0.75;
+        b.currentR = b.baseR * reach * (0.85 + baseIntensity * 0.35);
+
+        // Decay onset flash
+        b.onsetFlash *= 0.88;
+      }
+    }
+
+    function draw(now) {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, w, h);
+
+      const pulse = getPulse(now);
+      let alpha = bpmLocked ? (0.5 + pulse * 0.5) : 0.14;
+
+      ctx.globalCompositeOperation = 'lighter';
+      for (let b of blobs) {
+        const flashBoost = b.onsetFlash * 0.35;
+        const a = Math.min(1, alpha + flashBoost);
+        const col = b.color || PRESSURE_COLORS[0];
+        const grd = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.currentR);
+        grd.addColorStop(0, col);
+        grd.addColorStop(0.35, col + 'cc');
+        grd.addColorStop(0.7, col + '44');
+        grd.addColorStop(1, col + '00');
+        ctx.fillStyle = grd;
+        ctx.globalAlpha = a;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.currentR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+    }
+
+    let lastTime = performance.now();
+    function loop(now) {
+      if (!running) return;
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+
+      if (analyser) {
+        analyser.getByteFrequencyData(dataArray);
+        const sampleRate = audioCtx.sampleRate;
+        const fftSize = analyser.fftSize;
+
+        // EDM-friendly bands
+        const bass = getBandEnergy(dataArray, sampleRate, fftSize, 20, 110);
+        const mid  = getBandEnergy(dataArray, sampleRate, fftSize, 120, 520);
+        const overall = getOverallEnergy(dataArray);
+
+        detectOnset(bass, mid, overall, now);
+        updateBPM(now);
+      }
+
+      updateBlobs(dt, now, getPulse(now));
+      draw(now);
+
+      if (!ui.classList.contains('hidden')) {
+        info.textContent = bpmLocked
+          ? `BPM: ${bpm.toFixed(1)} | Locked`
+          : 'Listening... (raise sensitivity if needed)';
+      }
+
+      requestAnimationFrame(loop);
+    }
+
+    sensSlider.addEventListener('input', () => {
+      sensitivity = parseFloat(sensSlider.value);
+      sensVal.textContent = sensitivity.toFixed(2);
+    });
+
+    async function startMic() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 1
+          },
+          video: false
+        });
+
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 2048;
+        analyser.smoothingTimeConstant = 0.55;
+        dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+        source = audioCtx.createMediaStreamSource(stream);
+        source.connect(analyser);
+
+        running = true;
+        ui.classList.add('hidden');
+        requestAnimationFrame(loop);
+
+        if (document.documentElement.requestFullscreen) {
+          document.documentElement.requestFullscreen().catch(() => {});
+        }
+      } catch (err) {
+        info.textContent = 'Mic permission denied or unavailable.';
+        console.error(err);
+      }
+    }
+
+    startBtn.addEventListener('click', startMic);
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'f' || e.key === 'F') {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen().catch(() => {});
+        } else {
+          document.exitFullscreen();
+        }
+      }
+    });
+
+    let lastTap = 0;
+    document.addEventListener('touchend', (e) => {
+      const now = Date.now();
+      if (now - lastTap < 300) {
+        ui.classList.toggle('hidden');
+      }
+      lastTap = now;
+    });
+  </script>
+</body>
+</html>
